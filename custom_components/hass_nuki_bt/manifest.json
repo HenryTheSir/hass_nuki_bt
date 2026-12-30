@@ -20,7 +20,7 @@
     "pyNukiBT"
   ],
   "requirements": [
-    "pyNukiBT==0.0.20"
+    "pyNukiBT @ git+https://github.com/HenryTheSir/pyNukiBT.git@98a2523d321f391668995316ebb7421184e1f956"
   ],
   "version": "0.0.0"
 }

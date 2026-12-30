@@ -145,12 +145,32 @@ SENSOR_TYPES: dict[str, NukiSensorEntityDescription] = {
     ),
 }
 
+OPENER_SENSOR_TYPES = {
+    "doorbell_suppression": NukiSensorEntityDescription(
+        key="doorbell_suppression",
+        name="Doorbell suppression mask",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        info_function=lambda slf: slf.device.advanced_config.get(slf.sensor),
+    ),
+    "doorbell_suppression_duration": NukiSensorEntityDescription(
+        key="doorbell_suppression_duration",
+        name="Doorbell suppression duration (raw)",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        info_function=lambda slf: slf.device.advanced_config.get(slf.sensor),
+    ),
+}
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     """Set up Nuki sensor based on a config entry."""
     coordinator: NukiDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities = [NukiSensor(coordinator, sensor) for sensor in SENSOR_TYPES]
+    if coordinator.device.device_type == NukiConst.NukiDeviceType.OPENER and hasattr(
+        coordinator.device, "advanced_config"
+    ):
+        entities.extend(NukiSensor(coordinator, key) for key in OPENER_SENSOR_TYPES)
     async_add_entities(entities)
 
 
@@ -162,7 +182,11 @@ class NukiSensor(NukiEntity, SensorEntity):
         super().__init__(coordinator)
         self.sensor = sensor
         self._attr_unique_id = f"{coordinator.base_unique_id}-{sensor}"
-        self.entity_description = SENSOR_TYPES[sensor]
+        self.entity_description = (
+            OPENER_SENSOR_TYPES[sensor]
+            if sensor in OPENER_SENSOR_TYPES
+            else SENSOR_TYPES[sensor]
+        )
         self._info_function = self.entity_description.info_function
         self._async_update_attrs()
 
