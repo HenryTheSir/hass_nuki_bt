@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pyNukiBT import NukiDevice, NukiConst
 
 if TYPE_CHECKING:
@@ -23,6 +25,8 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 DEVICE_STARTUP_TIMEOUT = 300
+DEFAULT_DOORBELL_MAX_AGE = timedelta(seconds=60)
+DOORBELL_CLOCK_SKEW_TOLERANCE = timedelta(seconds=2)
 
 
 class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
@@ -38,6 +42,7 @@ class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
         device_name: str,
         connectable: bool,
         security_pin: int = None,
+        doorbell_max_age: timedelta = DEFAULT_DOORBELL_MAX_AGE,
     ) -> None:
         """Initialize global nuki data updater."""
         super().__init__(
@@ -54,9 +59,25 @@ class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
         self.device_name = device_name
         self.base_unique_id = base_unique_id
         self.model = None
-        self.last_nuki_log_entry = {"index" : 0}
+        self.last_nuki_log_entry = {"index": 0}
         self._security_pin = security_pin
+        self._doorbell_log_index: int | None = None
+        self._log_lock = asyncio.Lock()
+        self._doorbell_max_age = doorbell_max_age
         self._unsubscribe_nuki_callbacks = None
+
+    @property
+    def supports_doorbell_events(self) -> bool:
+        """Return whether this entry can read Opener doorbell logs."""
+        return (
+            self._security_pin is not None
+            and self.device.device_type == NukiConst.NukiDeviceType.OPENER
+        )
+
+    @property
+    def doorbell_signal(self) -> str:
+        """Return the dispatcher signal for this Opener."""
+        return f"hass_nuki_bt_doorbell_{self.base_unique_id}"
 
     @callback
     def _async_start(self) -> None:
@@ -81,7 +102,10 @@ class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
         service_info: bluetooth.BluetoothServiceInfoBleak,
         seconds_since_last_poll: float | None,
     ) -> bool:
-        return self.device.poll_needed(seconds_since_last_poll)
+        return self.device.poll_needed(seconds_since_last_poll) or (
+            self.supports_doorbell_events
+            and (seconds_since_last_poll is None or seconds_since_last_poll >= 30)
+        )
 
     async def _async_update(
         self, service_info: bluetooth.BluetoothServiceInfoBleak = None
@@ -118,13 +142,61 @@ class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
 
     async def async_get_last_action_log_entry(self):
         """Get the last action log entry."""
-        if self._security_pin is not None: #security pin can be 0, so check for None
+        async with self._log_lock:
+            await self._async_read_logs()
+
+    def _is_recent_doorbell_log(
+        self, timestamp: datetime | None, offset: int | None, now: datetime
+    ) -> bool:
+        """Check the Opener log timestamp against the dispatch time."""
+        if not isinstance(timestamp, datetime):
+            return False
+        if timestamp.tzinfo is None:
+            if offset is None or not -1440 < offset < 1440:
+                return False
+            timestamp = timestamp.replace(tzinfo=timezone(timedelta(minutes=offset)))
+        age = now - timestamp
+        return -DOORBELL_CLOCK_SKEW_TOLERANCE <= age <= self._doorbell_max_age
+
+    async def _async_read_logs(self) -> None:
+        if self._security_pin is not None:  # security pin can be 0, so check for None
             # get the latest log entry
             # todo: check if Nuki logging is enabled
             logs = await self.device.request_log_entries(
                 security_pin=self._security_pin, count=1
             )
             if logs:
+                newest = logs[0]
+                if self.supports_doorbell_events:
+                    previous = self._doorbell_log_index
+                    if previous is not None and newest.index > previous:
+                        count = min(10, newest.index - previous)
+                        new_logs = (
+                            logs
+                            if count == 1
+                            else await self.device.request_log_entries(
+                                security_pin=self._security_pin,
+                                count=count,
+                                start_index=newest.index,
+                            )
+                        )
+                        now = datetime.now(timezone.utc)
+                        state = self.device.keyturner_state or {}
+                        offset = state.get("timezone_offset")
+                        rings = {
+                            log.index
+                            for log in (*new_logs, newest)
+                            if previous < log.index <= newest.index
+                            and log.type == NukiConst.LogEntryType.DOOR_SENSOR
+                            and self._is_recent_doorbell_log(
+                                log.get("timestamp"), offset, now
+                            )
+                        }
+                        for index in sorted(rings):
+                            async_dispatcher_send(
+                                self.hass, self.doorbell_signal, index
+                            )
+                    self._doorbell_log_index = newest.index
                 if logs[0].type in [NukiConst.LogEntryType.LOCK_ACTION, NukiConst.LogEntryType.KEYPAD_ACTION]:
                     # todo: handle other log types
                     self.last_nuki_log_entry = logs[0]
@@ -139,4 +211,3 @@ class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
                         if log.type in [NukiConst.LogEntryType.LOCK_ACTION, NukiConst.LogEntryType.KEYPAD_ACTION]:
                             self.last_nuki_log_entry = log
                             break
-
