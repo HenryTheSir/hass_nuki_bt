@@ -1,12 +1,19 @@
 """Nuki Opener mode switches."""
 
+import asyncio
+import logging
+
+from bleak import BleakError
+from construct import ConstructError
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError
-from pyNukiBT import NukiConst, NukiOpenerConst
+from pyNukiBT import NukiConst, NukiErrorException, NukiOpenerConst
 
 from .const import DOMAIN
 from .entity import NukiEntity
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -16,7 +23,69 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities = [NukiModeSwitch(coordinator, False), NukiModeSwitch(coordinator, True)]
     if coordinator.supports_doorbell_events and hasattr(coordinator.device, "set_ring_to_open_config"):
         entities.append(NukiRtoOnceSwitch(coordinator))
+    if coordinator.supports_doorbell_events and hasattr(
+        coordinator.device, "set_doorbell_suppression"
+    ):
+        write_lock = asyncio.Lock()
+        entities.extend(
+            NukiSuppressionSwitch(coordinator, bit, key, write_lock)
+            for bit, key in (
+                (4, "suppress_on_ring"),
+                (2, "suppress_in_rto"),
+                (1, "suppress_in_continuous_mode"),
+            )
+        )
     async_add_entities(entities)
+
+
+class NukiSuppressionSwitch(NukiEntity, SwitchEntity):
+    """Control one bit of the Opener's doorbell suppression mask."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator, bit, key, write_lock):
+        super().__init__(coordinator)
+        self._bit = bit
+        self._write_lock = write_lock
+        self._attr_translation_key = key
+        self._attr_unique_id = f"{coordinator.base_unique_id}-{key}"
+
+    @property
+    def is_on(self):
+        mask = self.device.advanced_config.get("doorbell_suppression")
+        return None if mask is None else bool(mask & self._bit)
+
+    async def _async_set_suppression(self, enabled):
+        async with self._write_lock:
+            try:
+                await self.device.update_config()
+                mask = self.device.advanced_config.get("doorbell_suppression")
+                if mask is None:
+                    raise HomeAssistantError("Opener suppression mask is unavailable")
+                new_mask = mask | self._bit if enabled else mask & ~self._bit
+                if new_mask != mask:
+                    await self.device.set_doorbell_suppression(
+                        self.coordinator._security_pin, mask=new_mask
+                    )
+            except (
+                BleakError,
+                ConstructError,
+                NukiErrorException,
+                TimeoutError,
+                RuntimeError,
+                ValueError,
+            ) as err:
+                raise HomeAssistantError(
+                    "Could not verify the Opener suppression setting"
+                ) from err
+            finally:
+                self.coordinator.async_update_listeners()
+
+    async def async_turn_on(self, **kwargs):
+        await self._async_set_suppression(True)
+
+    async def async_turn_off(self, **kwargs):
+        await self._async_set_suppression(False)
 
 
 class NukiModeSwitch(NukiEntity, SwitchEntity):
@@ -39,10 +108,35 @@ class NukiModeSwitch(NukiEntity, SwitchEntity):
         on, off = (actions.ACTIVATE_CM, actions.DEACTIVATE_CM) if self._continuous else (
             actions.ACTIVATE_RTO, actions.DEACTIVATE_RTO
         )
-        await self.async_lock_action(on if enabled else off)
-        await self.device.update_state()
+        action = on if enabled else off
+        stage = "action and activity-log follow-up"
+        _LOGGER.debug("Opener mode: requested %s", action.name)
+        try:
+            await self.async_lock_action(action)
+            _LOGGER.debug("Opener mode: %s action flow returned", action.name)
+            stage = "state refresh"
+            await self.device.update_state()
+        except Exception as err:
+            _LOGGER.debug(
+                "Opener mode: %s failed during %s (%s)",
+                action.name,
+                stage,
+                type(err).__name__,
+            )
+            raise
         self.coordinator.async_update_listeners()
-        if self.is_on != enabled:
+        state = self.device.keyturner_state or {}
+        confirmed = self.is_on
+        _LOGGER.debug(
+            "Opener mode: %s readback: nuki_state=%s, lock_state=%s, "
+            "requested_on=%s, observed_on=%s",
+            action.name,
+            state.get("nuki_state"),
+            state.get("lock_state"),
+            enabled,
+            confirmed,
+        )
+        if confirmed != enabled:
             raise HomeAssistantError("Opener did not confirm the requested mode")
 
     async def async_turn_on(self, **kwargs):

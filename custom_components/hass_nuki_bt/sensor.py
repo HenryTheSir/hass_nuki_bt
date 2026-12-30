@@ -16,6 +16,7 @@ from homeassistant.const import (
     PERCENTAGE,
     SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
     EntityCategory,
+    UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -154,10 +155,27 @@ OPENER_SENSOR_TYPES = {
     ),
     "doorbell_suppression_duration": NukiSensorEntityDescription(
         key="doorbell_suppression_duration",
-        name="Doorbell suppression duration (raw)",
+        name="Doorbell suppression duration",
+        native_unit_of_measurement=UnitOfTime.MILLISECONDS,
         entity_category=EntityCategory.DIAGNOSTIC,
         info_function=lambda slf: slf.device.advanced_config.get(slf.sensor),
     ),
+    **{
+        key: NukiSensorEntityDescription(
+            key=key,
+            name=name,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            info_function=lambda slf: slf.device.advanced_config.get(slf.sensor),
+        )
+        for key, name in (
+            ("sound_ring", "Ring sound (raw)"),
+            ("sound_open", "Opening sound (raw)"),
+            ("sound_rto", "Ring to Open sound (raw)"),
+            ("sound_cm", "Continuous mode sound (raw)"),
+            ("sound_confirmation", "Confirmation sound (raw)"),
+            ("sound_level", "Sound level (raw)"),
+        )
+    },
 }
 
 

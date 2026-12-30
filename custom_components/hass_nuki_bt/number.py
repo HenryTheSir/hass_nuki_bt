@@ -3,7 +3,7 @@
 from bleak import BleakError
 from construct import ConstructError
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.const import EntityCategory
+from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.exceptions import HomeAssistantError
 from pyNukiBT import NukiErrorException
 
@@ -20,17 +20,11 @@ async def async_setup_entry(hass, entry, async_add_entities):
         entities = [
             NukiSuppressionNumber(
                 coordinator,
-                "mask",
-                "doorbell_suppression",
-                "Doorbell suppression mask",
-                7,
-            ),
-            NukiSuppressionNumber(
-                coordinator,
                 "duration",
                 "doorbell_suppression_duration",
-                "Doorbell suppression duration (raw)",
+                "Doorbell suppression duration",
                 65535,
+                unit_of_measurement=UnitOfTime.MILLISECONDS,
             ),
         ]
         if hasattr(coordinator.device, "set_ring_to_open_config"):
@@ -39,8 +33,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
                     coordinator,
                     "timeout",
                     "rto_timeout",
-                    "Ring to Open timeout (raw)",
+                    "Ring to Open timeout",
                     255,
+                    unit_of_measurement=UnitOfTime.MINUTES,
                 )
             )
         async_add_entities(entities)
@@ -54,13 +49,16 @@ class NukiSuppressionNumber(NukiEntity, NumberEntity):
     _attr_native_min_value = 0
     _attr_native_step = 1
 
-    def __init__(self, coordinator, parameter, key, name, maximum):
+    def __init__(
+        self, coordinator, parameter, key, name, maximum, *, unit_of_measurement=None
+    ):
         super().__init__(coordinator)
         self._parameter = parameter
         self._key = key
         self._attr_name = name
         self._attr_unique_id = f"{coordinator.base_unique_id}-{key}-setting"
         self._attr_native_max_value = maximum
+        self._attr_native_unit_of_measurement = unit_of_measurement
 
     @property
     def native_value(self):
