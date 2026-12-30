@@ -17,7 +17,7 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from pyNukiBT import NukiDevice, NukiConst
+from pyNukiBT import NukiDevice, NukiConst, NukiErrorException
 
 if TYPE_CHECKING:
     from bleak.backends.device import BLEDevice
@@ -143,7 +143,10 @@ class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
     async def async_get_last_action_log_entry(self):
         """Get the last action log entry."""
         async with self._log_lock:
-            await self._async_read_logs()
+            try:
+                await self._async_read_logs()
+            except (BleakError, NukiErrorException, TimeoutError) as err:
+                _LOGGER.debug("Optional Nuki activity log unavailable: %s", err)
 
     def _is_recent_doorbell_log(
         self, timestamp: datetime | None, offset: int | None, now: datetime
